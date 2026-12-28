@@ -1,4 +1,4 @@
-"""Drop-in replacement for cloud-runner/api/run.js on Modal Sandboxes (v2 - Fast & Safe).
+"""Drop-in replacement for cloud-runner/api/run.js on Modal Sandboxes (v2.1 - Fast & Safe).
 
 Improvements over v1:
 - Pre-installs Node.js 20 LTS + npm in sandbox_image (no reinstalling Node on every Vite/Three.js run).
@@ -6,12 +6,10 @@ Improvements over v1:
 - Eliminates fragile `sb.processes.get(proc_id)` polling by writing stdout/stderr + rc to
   `/tmp/qpeo-<cmdId>.{out,rc}` inside the sandbox and reading them cleanly.
 - Longer initial wait window (25s) and poll window (10s) so most commands finish in 1 round-trip.
-- Keeps `@modal.asgi_app()` so FastAPI Request injection works reliably.
+- No `from __future__ import annotations` so FastAPI properly injects `request: Request`.
 - Returns clean terminal error (`cancelled` / exit 124) if a polled sandbox is gone, preventing
   Cloudflare Worker infinite retry loops.
 """
-
-from __future__ import annotations
 
 import base64
 import hmac
@@ -20,7 +18,7 @@ import os
 import re
 import secrets
 import time
-from typing import Any
+from typing import Any, Optional, Tuple
 
 import modal
 
@@ -160,7 +158,6 @@ print(json.dumps({"done": True, "exit_code": rc, "output": text, "truncated": tr
 app = modal.App(APP_NAME)
 warm_sandboxes = modal.Dict.from_name(WARM_DICT_NAME, create_if_missing=True)
 
-# Pre-install Node.js 20 LTS + npm + common CLI tools so Vite/Three.js builds don't reinstall Node.
 sandbox_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("bash", "coreutils", "curl", "git", "ca-certificates", "jq", "unzip", "xz-utils")
@@ -173,7 +170,7 @@ sandbox_image = (
 api_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]")
 
 
-def _truncate_output(raw: str) -> tuple[str, bool]:
+def _truncate_output(raw: str) -> Tuple[str, bool]:
     middle_truncated = "... [QPEO: " in raw and "bytes omitted in middle;" in raw
     if len(raw) > MAX_OUTPUT_CHARS:
         omitted = len(raw) - (HEAD_CHARS + TAIL_CHARS)
@@ -186,7 +183,7 @@ def _truncate_output(raw: str) -> tuple[str, bool]:
     return raw, middle_truncated
 
 
-def _is_authorized(auth_header: str | None) -> bool:
+def _is_authorized(auth_header: Optional[str]) -> bool:
     expected_secret = os.environ.get(ENV_KEY, "")
     if len(expected_secret) < 40 or not auth_header:
         return False
@@ -195,16 +192,16 @@ def _is_authorized(auth_header: str | None) -> bool:
     return len(actual) == len(expected) and hmac.compare_digest(actual, expected)
 
 
-def _get_volume(workspace: str | None) -> modal.Volume:
+def _get_volume(workspace: Optional[str]) -> modal.Volume:
     vol_name = f"qpeo-auto-{workspace}" if workspace else "qpeo-work"
     return modal.Volume.from_name(vol_name, create_if_missing=True)
 
 
-def _ws_key(workspace: str | None) -> str:
+def _ws_key(workspace: Optional[str]) -> str:
     return workspace or "default"
 
 
-def _get_or_create_sandbox(workspace: str | None, effective_seconds: int) -> modal.Sandbox:
+def _get_or_create_sandbox(workspace: Optional[str], effective_seconds: int) -> modal.Sandbox:
     key = _ws_key(workspace)
     existing_id = warm_sandboxes.get(key)
     if isinstance(existing_id, str) and existing_id:
@@ -236,7 +233,7 @@ def _get_or_create_sandbox(workspace: str | None, effective_seconds: int) -> mod
     return sb
 
 
-def _exec_check(sb: modal.Sandbox, cmd_id: str, wait_s: float) -> dict[str, Any]:
+def _exec_check(sb: modal.Sandbox, cmd_id: str, wait_s: float) -> dict:
     proc = sb.exec(
         "python3",
         "-c",
@@ -297,7 +294,6 @@ def run():
             if not isinstance(sb_id, str) or not sb_id or not isinstance(cmd_id, str) or not cmd_id:
                 return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
             if not re.fullmatch(r"[a-f0-9]{16,32}", cmd_id):
-                # Handle legacy tickets cleanly without trapping the Worker queue forever.
                 return JSONResponse(
                     {
                         "error": "cancelled",
@@ -335,7 +331,6 @@ def run():
                 try:
                     sb = modal.Sandbox.from_id(sb_id)
                 except Exception:
-                    # Sandbox expired/terminated: return terminal cancelled so Worker clears queue.
                     elapsed_ms = int((time.monotonic() - started_at) * 1000)
                     return JSONResponse(
                         {
@@ -371,7 +366,6 @@ def run():
                 try:
                     status = _exec_check(sb, cmd_id, POLL_WAIT_SECONDS)
                 except Exception:
-                    # If the sandbox died mid-poll, terminate cleanly instead of hanging Worker queue.
                     elapsed_ms = int((time.monotonic() - started_at) * 1000)
                     return JSONResponse(
                         {
