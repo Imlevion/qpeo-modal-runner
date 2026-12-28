@@ -4,19 +4,13 @@ Preserves the exact HTTP contract expected by Qpeo's Cloudflare Worker (web-mcp)
   POST <endpoint_url>
   Authorization: Bearer <QPEO_RUN_KEY>
   Body JSON: { op: "start" | "poll" | "cancel" | "meter", script, seconds, workspace, ticket }
-
-Free tier advantage: Modal Starter includes $30/month recurring compute, billed per second,
-with zero charge while idle (vs Vercel Sandbox Hobby's 5 Active CPU hours/month).
 """
-
-from __future__ import annotations
 
 import hmac
 import os
 import re
 import secrets
 import time
-from typing import Any
 
 import modal
 
@@ -69,7 +63,7 @@ sandbox_image = (
 api_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]")
 
 
-def _truncate_output(raw: str) -> tuple[str, bool]:
+def _truncate_output(raw: str):
     middle_truncated = "... [QPEO: " in raw and "bytes omitted in middle;" in raw
     if len(raw) > MAX_OUTPUT_CHARS:
         omitted = len(raw) - (HEAD_CHARS + TAIL_CHARS)
@@ -82,7 +76,7 @@ def _truncate_output(raw: str) -> tuple[str, bool]:
     return raw, middle_truncated
 
 
-def _is_authorized(auth_header: str | None) -> bool:
+def _is_authorized(auth_header):
     expected_secret = os.environ.get(ENV_KEY, "")
     if len(expected_secret) < 40 or not auth_header:
         return False
@@ -91,27 +85,19 @@ def _is_authorized(auth_header: str | None) -> bool:
     return len(actual) == len(expected) and hmac.compare_digest(actual, expected)
 
 
-def _get_volume(workspace: str | None) -> modal.Volume:
+def _get_volume(workspace):
     vol_name = f"qpeo-auto-{workspace}" if workspace else "qpeo-work"
     return modal.Volume.from_name(vol_name, create_if_missing=True)
 
 
-@app.function(
-    image=api_image,
-    secrets=[modal.Secret.from_name(SECRET_NAME)],
-    timeout=90,
-)
-@modal.fastapi_endpoint(method="POST")
-def run(body: dict[str, Any], request: Any):
-    from fastapi.responses import JSONResponse
-
+def _handle_run(body, auth_header):
     headers = {"Cache-Control": "no-store"}
 
-    if not _is_authorized(request.headers.get("authorization")):
-        return JSONResponse({"error": "unauthorized"}, status_code=401, headers=headers)
+    if not _is_authorized(auth_header):
+        return 401, {"error": "unauthorized"}, headers
 
     if not isinstance(body, dict):
-        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
+        return 400, {"error": "invalid_request"}, headers
 
     op = body.get("op")
     ticket = body.get("ticket") or {}
@@ -120,7 +106,7 @@ def run(body: dict[str, Any], request: Any):
     workspace = body.get("workspace")
 
     if op == "meter":
-        return JSONResponse({"days": {}}, status_code=200, headers=headers)
+        return 200, {"days": {}}, headers
 
     is_poll = op in ("poll", "cancel")
 
@@ -128,7 +114,7 @@ def run(body: dict[str, Any], request: Any):
         sb_id = ticket.get("name")
         proc_id = ticket.get("cmdId")
         if not isinstance(sb_id, str) or not sb_id or not isinstance(proc_id, str) or not proc_id:
-            return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
+            return 400, {"error": "invalid_request"}, headers
     elif op == "start":
         if (
             not isinstance(script, str)
@@ -140,13 +126,13 @@ def run(body: dict[str, Any], request: Any):
             or seconds < 60
             or seconds > 2700
         ):
-            return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
+            return 400, {"error": "invalid_request"}, headers
         if workspace is not None and (
             not isinstance(workspace, str) or not re.fullmatch(r"[a-f0-9]{32}", workspace)
         ):
-            return JSONResponse({"error": "invalid_workspace"}, status_code=400, headers=headers)
+            return 400, {"error": "invalid_workspace"}, headers
     else:
-        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
+        return 400, {"error": "invalid_request"}, headers
 
     effective_seconds = min(seconds, 900) if op == "start" else 60
     started_at = time.monotonic()
@@ -162,13 +148,13 @@ def run(body: dict[str, Any], request: Any):
                 stage = "cancel"
                 sb.terminate(wait=True)
                 elapsed_ms = int((time.monotonic() - started_at) * 1000)
-                return JSONResponse(
+                return (
+                    200,
                     {
                         "error": "cancelled",
                         "usage": {"cpuMs": elapsed_ms, "network": {"ingress": 0, "egress": 0}},
                     },
-                    status_code=200,
-                    headers=headers,
+                    headers,
                 )
 
             stage = "inspect"
@@ -214,10 +200,10 @@ def run(body: dict[str, Any], request: Any):
 
         if rc is None:
             keep = True
-            return JSONResponse(
+            return (
+                200,
                 {"pending": True, "ticket": {"name": sb.object_id, "cmdId": proc.object_id}},
-                status_code=200,
-                headers=headers,
+                headers,
             )
 
         stage = "output"
@@ -227,7 +213,8 @@ def run(body: dict[str, Any], request: Any):
         keep = False
         elapsed_ms = int((time.monotonic() - started_at) * 1000)
 
-        return JSONResponse(
+        return (
+            200,
             {
                 "exit_code": rc,
                 "output": output,
@@ -239,20 +226,19 @@ def run(body: dict[str, Any], request: Any):
                     "network": {"ingress": 0, "egress": 0},
                 },
             },
-            status_code=200,
-            headers=headers,
+            headers,
         )
     except Exception as exc:
         msg = str(exc).lower()
         code = 402 if "quota" in msg or "billing" in msg else 503
-        return JSONResponse(
+        return (
+            code,
             {
                 "error": "quota_or_plan" if code == 402 else "cloud_unavailable",
                 "stage": stage,
                 "detail": str(exc)[:240],
             },
-            status_code=code,
-            headers=headers,
+            headers,
         )
     finally:
         if sb is not None and not keep:
@@ -260,3 +246,27 @@ def run(body: dict[str, Any], request: Any):
                 sb.terminate(wait=False)
             except Exception:
                 pass
+
+
+@app.function(
+    image=api_image,
+    secrets=[modal.Secret.from_name(SECRET_NAME)],
+    timeout=90,
+)
+@modal.asgi_app()
+def run():
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
+
+    web_app = FastAPI()
+
+    @web_app.post("/")
+    async def handle(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        status_code, payload, headers = _handle_run(body, request.headers.get("authorization"))
+        return JSONResponse(payload, status_code=status_code, headers=headers)
+
+    return web_app
