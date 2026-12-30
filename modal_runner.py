@@ -155,6 +155,8 @@ for p in (out_path, rc_path, pid_path):
 print(json.dumps({"done": True, "exit_code": rc, "output": text, "truncated": truncated}))
 """
 
+RUNNER_PREVIEW_PY = 'import os, sys, stat, json, hashlib, time\nfrom pathlib import Path\ndef render_frame(root,relative_path):\n    """Read one explicit renderer output, never capture the host desktop or execute a renderer."""\n    import base64\n    import io\n    import warnings\n    try:\n        from PIL import Image, UnidentifiedImageError\n    except ImportError as exc:\n        raise ValueError("Visual preview requires Pillow in this runtime; install it once.") from exc\n    if not isinstance(relative_path,str) or not 1<=len(relative_path)<=240 or "\\\\" in relative_path:\n        raise ValueError("Expected renders/<image file>")\n    parts=relative_path.split("/")\n    if len(parts)<2 or parts[0]!="renders" or any(not x or x.startswith(".") or not x.isprintable() for x in parts):\n        raise ValueError("Only explicit, non-hidden files under renders/ are allowed")\n    if Path(parts[-1]).suffix.lower() not in (".png",".jpg",".jpeg",".webp"):\n        raise ValueError("Expected a PNG, JPEG or WebP render")\n    root=Path(root).resolve()\n    target=root\n    for part in parts:\n        target=target/part\n        if target.is_symlink():raise ValueError("Symlink render paths are not allowed")\n    # O_NONBLOCK prevents an untrusted FIFO from blocking; O_NOFOLLOW rejects a symlink at open.\n    fd=os.open(target,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)\n    with os.fdopen(fd,"rb") as f:\n        before=os.fstat(f.fileno())\n        if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or not 1<=before.st_size<=32*1024*1024:\n            raise ValueError("Expected one regular render file, max 32 MiB")\n        raw=f.read(32*1024*1024+1)\n        after=os.fstat(f.fileno())\n    if len(raw)!=before.st_size or before.st_mtime_ns!=after.st_mtime_ns:\n        raise ValueError("Render changed during read; retry after it finishes")\n    try:\n        with warnings.catch_warnings():\n            warnings.simplefilter("error",Image.DecompressionBombWarning)\n            with Image.open(io.BytesIO(raw),formats=["PNG","JPEG","WEBP"]) as img:\n                if img.width*img.height>24_000_000 or img.width<1 or img.height<1:\n                    raise ValueError("Render pixel budget exceeded")\n                original_dimensions=[img.width,img.height]\n                img.thumbnail((900,900))\n                rgba=img.convert("RGBA")\n                out=Image.new("RGB",rgba.size,(255,255,255))\n                out.paste(rgba,mask=rgba.getchannel("A"))\n    except (UnidentifiedImageError,Image.DecompressionBombError,Image.DecompressionBombWarning,OSError) as exc:\n        raise ValueError("Render is not a complete supported image") from exc\n    jpeg=None\n    for limit in (900,765,630,495,360):\n        out.thumbnail((limit,limit))\n        for quality in (82,65,48,33):\n            buf=io.BytesIO()\n            out.save(buf,format="JPEG",quality=quality)\n            if buf.tell()<=42000:\n                jpeg=buf.getvalue()\n                break\n        if jpeg is not None:break\n    if jpeg is None:raise ValueError("Frame exceeds transport budget")\n    info={"origin":"renderer_output","path":relative_path,"source_sha256":hashlib.sha256(raw).hexdigest(),\n          "frame_sha256":hashlib.sha256(jpeg).hexdigest(),"source_dimensions":original_dimensions,\n          "width":out.width,"height":out.height,"source_mtime_ns":before.st_mtime_ns,"captured_at":time.time()}\n    return {"content":[{"type":"text","text":json.dumps(info,separators=(",",":"))},\n        {"type":"image","mimeType":"image/jpeg","data":base64.b64encode(jpeg).decode("ascii")}],"isError":False}\n\n\ntry:\n    print(json.dumps(render_frame("/work",sys.argv[1]),separators=(",",":")))\nexcept (ValueError,OSError,TypeError) as exc:\n    print(json.dumps({"content":[{"type":"text","text":str(exc)[:180]}],"isError":True}))\n'
+
 app = modal.App(APP_NAME)
 warm_sandboxes = modal.Dict.from_name(WARM_DICT_NAME, create_if_missing=True)
 
@@ -164,6 +166,7 @@ sandbox_image = (
     .run_commands(
         "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*"
     )
+    .pip_install("Pillow==13.0.0")
     .env({"DEBIAN_FRONTEND": "noninteractive"})
 )
 
@@ -282,6 +285,30 @@ def run():
         script = body.get("script")
         seconds = body.get("seconds")
         workspace = body.get("workspace")
+
+        # Runtime-independent visual feedback: read an explicit renderer output
+        # from the existing workspace, never a host screenshot or another runtime.
+        if op == "preview":
+            path=body.get("path")
+            if (set(body)-{"op","workspace","path"} or
+                not isinstance(workspace,str) or not re.fullmatch(r"[a-f0-9]{32}",workspace) or
+                not isinstance(path,str) or not 1<=len(path)<=240 or not path.startswith("renders/")):
+                return JSONResponse({"error":"invalid_preview_request"},status_code=400,headers=headers)
+            try:
+                existing=warm_sandboxes.get(_ws_key(workspace))
+                if not isinstance(existing,str) or not existing:
+                    return JSONResponse({"error":"no_active_runtime","detail":"Run the renderer in this workspace first."},status_code=409,headers=headers)
+                sb=modal.Sandbox.from_id(existing)
+                proc=sb.exec("python3","-c",RUNNER_PREVIEW_PY,path,timeout=20)
+                output=proc.stdout.read() or ""
+                if proc.wait()!=0 or len(output)>65536:
+                    return JSONResponse({"error":"preview_failed"},status_code=422,headers=headers)
+                result=json.loads(output)
+                if not isinstance(result,dict) or not isinstance(result.get("content"),list):
+                    return JSONResponse({"error":"preview_failed"},status_code=422,headers=headers)
+                return JSONResponse(result,status_code=422 if result.get("isError") else 200,headers=headers)
+            except Exception:
+                return JSONResponse({"error":"preview_unavailable"},status_code=503,headers=headers)
 
         if op == "meter":
             return JSONResponse({"days": {}}, status_code=200, headers=headers)
@@ -438,3 +465,4 @@ def run():
             )
 
     return web_app
+
