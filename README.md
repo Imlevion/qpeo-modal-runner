@@ -4,7 +4,15 @@ An optional execution backend for Qpeo. It runs approved commands in isolated Mo
 
 ## Source status
 
-The existing command API supports `start`, `poll`, `cancel`, and `meter`. This source update adds an experimental **renderer-neutral preview** operation. It has been tested locally against image fixtures and a real Blender-generated image, but has not been deployed or exercised on a live Modal account. The existing Qpeo connector must forward its image content blocks before an AI client can use this endpoint.
+The existing command API supports `start`, `poll`, `cancel`, and `meter`. This source update adds the **qpeo-runtime-v1** protocol for the Qpeo Android 0.24.0 external runtime, with staged source synchronization and renderer-neutral preview. It has been tested locally against image fixtures and a real Blender-generated image, but has not been deployed or exercised on a live Modal account. Qpeo Android 0.24.0 includes the connector adapter that forwards these image blocks through its existing MCP connection.
+
+## Android connection protocol
+
+Deploy this updated runner, then configure its HTTPS endpoint and access key in Qpeo Android Settings. The app's owner enables cloud execution separately for each project. The app first requests `{"op":"capabilities","workspace":"<workspace ID>"}` to check that the backend supports `qpeo-runtime-v1` before any selected source is uploaded.
+
+`sync` receives a bounded source manifest (relative path, base64 UTF-8 bytes, SHA-256 per file) and a canonical manifest hash. It validates and atomically replaces `/work/project` using the existing per-workspace Sandbox/Volume; `/work/.local` and `/work/renders` remain separate. Limits are 4 MiB raw source, 1000 files, max 1 MiB per file. Local Android staged source is authoritative, and remote-only edits are not silently copied back.
+
+Android queues `start`/ `poll` asynchronously, sets `QPEO_PROJECT=/work/project` and `QPEO_RENDER_DIR=/work/renders/<run ID>`, then requests `preview` for the specific run's output. No per-library MCP is necessary. Workspace volumes persist until the account owner removes them; do not upload secrets or private projects without consent.
 
 ## Preview protocol
 

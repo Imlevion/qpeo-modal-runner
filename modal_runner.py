@@ -157,6 +157,8 @@ print(json.dumps({"done": True, "exit_code": rc, "output": text, "truncated": tr
 
 RUNNER_PREVIEW_PY = 'import os, sys, stat, json, hashlib, time\nfrom pathlib import Path\ndef render_frame(root,relative_path):\n    """Read one explicit renderer output, never capture the host desktop or execute a renderer."""\n    import base64\n    import io\n    import warnings\n    try:\n        from PIL import Image, UnidentifiedImageError\n    except ImportError as exc:\n        raise ValueError("Visual preview requires Pillow in this runtime; install it once.") from exc\n    if not isinstance(relative_path,str) or not 1<=len(relative_path)<=240 or "\\\\" in relative_path:\n        raise ValueError("Expected renders/<image file>")\n    parts=relative_path.split("/")\n    if len(parts)<2 or parts[0]!="renders" or any(not x or x.startswith(".") or not x.isprintable() for x in parts):\n        raise ValueError("Only explicit, non-hidden files under renders/ are allowed")\n    if Path(parts[-1]).suffix.lower() not in (".png",".jpg",".jpeg",".webp"):\n        raise ValueError("Expected a PNG, JPEG or WebP render")\n    root=Path(root).resolve()\n    target=root\n    for part in parts:\n        target=target/part\n        if target.is_symlink():raise ValueError("Symlink render paths are not allowed")\n    # O_NONBLOCK prevents an untrusted FIFO from blocking; O_NOFOLLOW rejects a symlink at open.\n    fd=os.open(target,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)\n    with os.fdopen(fd,"rb") as f:\n        before=os.fstat(f.fileno())\n        if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or not 1<=before.st_size<=32*1024*1024:\n            raise ValueError("Expected one regular render file, max 32 MiB")\n        raw=f.read(32*1024*1024+1)\n        after=os.fstat(f.fileno())\n    if len(raw)!=before.st_size or before.st_mtime_ns!=after.st_mtime_ns:\n        raise ValueError("Render changed during read; retry after it finishes")\n    try:\n        with warnings.catch_warnings():\n            warnings.simplefilter("error",Image.DecompressionBombWarning)\n            with Image.open(io.BytesIO(raw),formats=["PNG","JPEG","WEBP"]) as img:\n                if img.width*img.height>24_000_000 or img.width<1 or img.height<1:\n                    raise ValueError("Render pixel budget exceeded")\n                original_dimensions=[img.width,img.height]\n                img.thumbnail((900,900))\n                rgba=img.convert("RGBA")\n                out=Image.new("RGB",rgba.size,(255,255,255))\n                out.paste(rgba,mask=rgba.getchannel("A"))\n    except (UnidentifiedImageError,Image.DecompressionBombError,Image.DecompressionBombWarning,OSError) as exc:\n        raise ValueError("Render is not a complete supported image") from exc\n    jpeg=None\n    for limit in (900,765,630,495,360):\n        out.thumbnail((limit,limit))\n        for quality in (82,65,48,33):\n            buf=io.BytesIO()\n            out.save(buf,format="JPEG",quality=quality)\n            if buf.tell()<=42000:\n                jpeg=buf.getvalue()\n                break\n        if jpeg is not None:break\n    if jpeg is None:raise ValueError("Frame exceeds transport budget")\n    info={"origin":"renderer_output","path":relative_path,"source_sha256":hashlib.sha256(raw).hexdigest(),\n          "frame_sha256":hashlib.sha256(jpeg).hexdigest(),"source_dimensions":original_dimensions,\n          "width":out.width,"height":out.height,"source_mtime_ns":before.st_mtime_ns,"captured_at":time.time()}\n    return {"content":[{"type":"text","text":json.dumps(info,separators=(",",":"))},\n        {"type":"image","mimeType":"image/jpeg","data":base64.b64encode(jpeg).decode("ascii")}],"isError":False}\n\n\ntry:\n    print(json.dumps(render_frame("/work",sys.argv[1]),separators=(",",":")))\nexcept (ValueError,OSError,TypeError) as exc:\n    print(json.dumps({"content":[{"type":"text","text":str(exc)[:180]}],"isError":True}))\n'
 
+RUNNER_SYNC_PY = 'import base64, hashlib, json, os, shutil, sys, tempfile\nfrom pathlib import Path\n\ndef canonical(value):\n    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")\n\ndef sync_snapshot(root, payload):\n    root=Path(root).resolve()\n    files=payload.get("files")\n    expected=payload.get("snapshot_sha256")\n    if not isinstance(files,list) or len(files)>1000 or hashlib.sha256(canonical(files)).hexdigest()!=expected:\n        raise ValueError("Bad snapshot manifest")\n    stage=Path(tempfile.mkdtemp(prefix=".qpeo-sync-",dir=root))\n    dest=root/"project"; backup=root/(".qpeo-old-"+stage.name)\n    seen=set();total=0\n    try:\n        for row in files:\n            if not isinstance(row,dict) or set(row)!={"path","data","sha256"}:raise ValueError("Bad source row")\n            path=row["path"]\n            if not isinstance(path,str) or not 1<=len(path)<=240 or "\\\\" in path or path in seen:raise ValueError("Bad source path")\n            parts=path.split("/")\n            if any(not x or x.startswith(".") or not x.isprintable() for x in parts):raise ValueError("Bad source path")\n            raw=base64.b64decode(row["data"],validate=True)\n            raw.decode("utf-8")\n            if b"\\0" in raw or len(raw)>1048576 or hashlib.sha256(raw).hexdigest()!=row["sha256"]:raise ValueError("Bad source bytes")\n            total+=len(raw)\n            if total>4*1024*1024:raise ValueError("Snapshot too large")\n            seen.add(path);p=stage.joinpath(*parts);p.parent.mkdir(parents=True,exist_ok=True)\n            with p.open("xb") as f:f.write(raw)\n        if dest.is_symlink() or dest.exists() and not dest.is_dir():raise ValueError("Unsafe project target")\n        if dest.exists():dest.rename(backup)\n        try:stage.rename(dest)\n        except BaseException:\n            if backup.exists():backup.rename(dest)\n            raise\n        if backup.exists():shutil.rmtree(backup)\n        return {"files":len(files),"snapshot_sha256":expected}\n    finally:\n        if stage.exists():shutil.rmtree(stage)\n\ntry:\n    raw=sys.stdin.buffer.read(6*1024*1024+1)\n    if len(raw)>6*1024*1024:raise ValueError("Snapshot envelope too large")\n    print(json.dumps(sync_snapshot("/work",json.loads(raw)),separators=(",",":")))\nexcept (ValueError,TypeError,OSError,KeyError) as exc:\n    print(json.dumps({"error":"invalid_snapshot","detail":str(exc)[:100]}))\n    sys.exit(1)\n'
+
 app = modal.App(APP_NAME)
 warm_sandboxes = modal.Dict.from_name(WARM_DICT_NAME, create_if_missing=True)
 
@@ -273,7 +275,10 @@ def run():
             return JSONResponse({"error": "unauthorized"}, status_code=401, headers=headers)
 
         try:
-            body = await request.json()
+            raw = await request.body()
+            if len(raw)>6*1024*1024:
+                return JSONResponse({"error":"request_too_large"},status_code=413,headers=headers)
+            body = json.loads(raw)
         except Exception:
             return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
 
@@ -285,6 +290,35 @@ def run():
         script = body.get("script")
         seconds = body.get("seconds")
         workspace = body.get("workspace")
+
+        if op == "capabilities":
+            return JSONResponse({"protocol":"qpeo-runtime-v1","operations":["sync","start","poll","cancel","preview"]},headers=headers)
+
+        if op == "sync":
+            files=body.get("files")
+            digest=body.get("snapshot_sha256")
+            if (set(body)!={"op","workspace","files","snapshot_sha256"} or
+                not isinstance(workspace,str) or not re.fullmatch(r"[a-f0-9]{32}",workspace) or
+                not isinstance(files,list) or len(files)>1000 or
+                not isinstance(digest,str) or not re.fullmatch(r"[a-f0-9]{64}",digest)):
+                return JSONResponse({"error":"invalid_snapshot"},status_code=400,headers=headers)
+            try:
+                payload=json.dumps({"files":files,"snapshot_sha256":digest},ensure_ascii=False,separators=(",",":")).encode("utf-8")
+                if len(payload)>6*1024*1024:return JSONResponse({"error":"snapshot_too_large"},status_code=413,headers=headers)
+                sb=_get_or_create_sandbox(workspace,900)
+                proc=sb.exec("python3","-c",RUNNER_SYNC_PY,timeout=30)
+                for start in range(0,len(payload),65536):
+                    proc.stdin.write(payload[start:start+65536])
+                    proc.stdin.drain()
+                proc.stdin.write_eof()
+                proc.stdin.drain()
+                output=proc.stdout.read() or ""
+                if proc.wait()!=0 or len(output)>1024:return JSONResponse({"error":"snapshot_rejected"},status_code=422,headers=headers)
+                result=json.loads(output)
+                if result.get("snapshot_sha256")!=digest or result.get("files")!=len(files):return JSONResponse({"error":"sync_not_verified"},status_code=422,headers=headers)
+                return JSONResponse(result,headers=headers)
+            except Exception:
+                return JSONResponse({"error":"runtime_sync_unavailable"},status_code=503,headers=headers)
 
         # Runtime-independent visual feedback: read an explicit renderer output
         # from the existing workspace, never a host screenshot or another runtime.
